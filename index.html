@@ -964,7 +964,7 @@ async function ensureVision() {
     VIS.pct = 0;
     const T = await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.7.5');
     T.env.allowLocalModels = false;
-    pipe = await T.pipeline('image-to-text', VIS.model, {
+    const load = () => T.pipeline('image-to-text', VIS.model, {
       dtype: 'q8',
       progress_callback: (x) => {
         if (x && x.status === 'progress' && typeof x.progress === 'number') {
@@ -972,6 +972,18 @@ async function ensureVision() {
         }
       }
     });
+    try {
+      pipe = await load();
+    } catch (e1) {
+      // 国内直连 huggingface.co 常失败，换官方镜像再来一次（只换主机，文件完全一样）
+      if (T.env.remoteHost !== 'https://hf-mirror.com') {
+        VIS.pct = 0;
+        T.env.remoteHost = 'https://hf-mirror.com';
+        pipe = await load();
+      } else {
+        throw e1;
+      }
+    }
     VIS.status = 'ready';
     VIS.pct = 100;
     VIS.loadedAt = Date.now();
@@ -2112,13 +2124,16 @@ async function send() {
         visionNote = await caption(img.dataUrl);
       } catch (e) {
         visionFail = String(e.message || e);
+        await autoLog('视觉失败', visionFail);
       }
     }
   }
 
   // 2) 组装 payload
   const userText = img
-    ? `${text || '看看这张图'}\n\n[附图 · ${img.w}×${img.h}]\n本机视觉描述（英文，机器生成）：${visionNote || '（没跑出来：' + (visionFail || '未知') + '）'}`
+    ? (visionNote
+        ? `${text || '看看这张图'}\n\n[附图 · ${img.w}×${img.h}]\n本机视觉描述（英文，机器生成）：${visionNote}`
+        : `[这张图没看成：本机视觉模型没加载成功（${visionFail || '未知原因'}）。]\n用户想让你看的是这张 ${img.w}×${img.h} 的图，但你现在看不到内容。请直接说明「图我没看到，因为本机视觉没加载成功」，不要猜图里有什么。\n用户的原话：${text || '看看这张图'}`)
     : text;
   const payload = buildPayload(sess, sys);
   // 把最后一条 user 的纯文本替换成带视觉上下文的版本

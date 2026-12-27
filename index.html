@@ -156,6 +156,21 @@ code{font-family:var(--mono);font-size:11.5px;background:var(--panel2);padding:1
 .attach button{width:26px;height:26px;border-radius:50%;border:1px solid var(--line);background:var(--panel2);color:var(--dim)}
 .uimg{display:block;max-width:150px;border-radius:9px;margin-bottom:6px;border:1px solid var(--line)}
 
+/* ===== v1.5：文件库 / 预览层 / 自动化徽标 ===== */
+.pill.auto{border-color:var(--lime-dim);color:var(--lime);background:rgba(182,255,61,.08)}
+.pill.auto i{background:var(--lime)}
+.fic{width:30px;height:30px;flex:0 0 auto;border-radius:8px;border:1px solid var(--line);background:var(--panel2);
+  display:flex;align-items:center;justify-content:center;font:10px/1 var(--mono);color:var(--lime)}
+.item .t{min-width:0;overflow:hidden}
+.item .t b{display:block;font:600 12.5px/1.4 var(--sans);color:var(--tx);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.modal{position:fixed;inset:0;background:rgba(4,6,8,.82);z-index:60;display:flex;align-items:center;justify-content:center;padding:18px}
+.mbox{width:100%;max-width:560px;max-height:80vh;display:flex;flex-direction:column;background:var(--panel);border:1px solid var(--line);border-radius:14px;overflow:hidden}
+.mhead{display:flex;align-items:center;gap:10px;padding:10px 12px;border-bottom:1px solid var(--line)}
+.mhead b{flex:1;font:600 12.5px/1.4 var(--sans);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mhead button{width:26px;height:26px;border-radius:50%;border:1px solid var(--line);background:var(--panel2);color:var(--dim)}
+.mbox img{max-width:100%;max-height:70vh;object-fit:contain;background:#000}
+.mbox pre{margin:0;padding:12px;overflow:auto;font:11.5px/1.6 var(--mono);color:var(--tx);white-space:pre-wrap}
+
 </style>
 </head>
 <body>
@@ -1011,7 +1026,7 @@ async function shrinkImage(file, max = 768, quality = 0.82) {
 
 /* ===== web/app.mjs ===== */
 /* ================= 常量 ================= */
-const VERSION = '1.4.0';
+const VERSION = '1.5.0';
 
 const MODELS = {
   'tomp-1.0-flash': {
@@ -1053,7 +1068,8 @@ const DEFAULT_SETTINGS = {
   temperature: 0.7,
   maxTokens: 512,
   maskPII: true,
-  autoCompact: true
+  autoCompact: true,
+  autoMode: true     // 自动化模式：把产出自动落到本地文件库
 };
 
 /* ================= 内置云端：已找好接好，无可配置项 ================= */
@@ -1067,13 +1083,18 @@ const CHANNELS = [
 const Store = (() => {
   const NAME = 'tomp';
   const KV = 'kv';
+  const FILES = 'files';
   let dbp = null;
   const open = () => {
     if (dbp) return dbp;
     dbp = new Promise((res, rej) => {
       if (!('indexedDB' in window)) return rej(new Error('no idb'));
-      const req = indexedDB.open(NAME, 1);
-      req.onupgradeneeded = () => { req.result.createObjectStore(KV); };
+      const req = indexedDB.open(NAME, 2);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(KV)) db.createObjectStore(KV);
+        if (!db.objectStoreNames.contains(FILES)) db.createObjectStore(FILES, { keyPath: 'id' });
+      };
       req.onsuccess = () => res(req.result);
       req.onerror = () => rej(req.error);
     }).catch(() => null);
@@ -1111,9 +1132,95 @@ const Store = (() => {
         tx.oncomplete = () => res(true);
         tx.onerror = () => res(false);
       });
+    },
+
+    /* ---------- 私有文件库（同一台机器，不上传） ---------- */
+    async fileAdd(rec) {
+      const db = await open();
+      if (!db) throw new Error('这个浏览器不支持本地文件库（IndexedDB 不可用）');
+      return new Promise((res, rej) => {
+        const tx = db.transaction(FILES, 'readwrite');
+        tx.objectStore(FILES).put(rec);
+        tx.oncomplete = () => res(rec);
+        tx.onerror = () => rej(tx.error);
+      });
+    },
+    async fileList() {
+      const db = await open();
+      if (!db) return [];
+      return new Promise((res) => {
+        const out = [];
+        const tx = db.transaction(FILES, 'readonly').objectStore(FILES).openCursor();
+        tx.onsuccess = (e) => {
+          const c = e.target.result;
+          if (!c) return res(out.sort((a, b) => b.createdAt - a.createdAt));
+          const v = c.value;
+          out.push({ id: v.id, name: v.name, type: v.type, size: v.size, createdAt: v.createdAt, origin: v.origin, text: v.text });
+          c.continue();
+        };
+        tx.onerror = () => res(out);
+      });
+    },
+    async fileGet(id) {
+      const db = await open();
+      if (!db) return null;
+      return new Promise((res) => {
+        const tx = db.transaction(FILES, 'readonly').objectStore(FILES).get(id);
+        tx.onsuccess = () => res(tx.result || null);
+        tx.onerror = () => res(null);
+      });
+    },
+    async fileDel(id) {
+      const db = await open();
+      if (!db) return false;
+      return new Promise((res) => {
+        const tx = db.transaction(FILES, 'readwrite');
+        tx.objectStore(FILES).delete(id);
+        tx.oncomplete = () => res(true);
+        tx.onerror = () => res(false);
+      });
+    },
+    async fileRename(id, name) {
+      const rec = await this.fileGet(id);
+      if (!rec) return false;
+      rec.name = name;
+      await this.fileAdd(rec);
+      return true;
     }
   };
 })();
+
+/* ---------- 文件库动作（手动 + 自动化共用一套） ---------- */
+const fileId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+
+async function putFile({ name, type, blob, origin = 'upload', text = false }) {
+  const id = fileId();
+  const rec = { id, name, type, size: blob.size, blob, createdAt: Date.now(), origin, text };
+  await Store.fileAdd(rec);
+  return rec;
+}
+
+async function appendDaily(text) {
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  const name = `记忆流/${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}.md`;
+  const list = await Store.fileList();
+  const old = list.find((f) => f.name === name);
+  let body = '';
+  if (old) {
+    const rec = await Store.fileGet(old.id);
+    body = rec?.blob ? await rec.blob.text() : '';
+    await Store.fileDel(old.id);
+  }
+  const blob = new Blob([body + text], { type: 'text/markdown' });
+  return putFile({ name, type: 'text/markdown', blob, origin: 'auto', text: true });
+}
+
+async function autoLog(kind, text) {
+  state.autoLog.unshift({ t: Date.now(), kind, text: clip(text, 70) });
+  state.autoLog = state.autoLog.slice(0, 12);
+  Store.set('autoLog', state.autoLog);
+}
 
 /* ================= 状态 ================= */
 const state = {
@@ -1128,6 +1235,11 @@ const state = {
   selftest: null,
   net: [],                                  // 每通道探测结果
   perf: { ttft: 0, render: 0, lastMs: 0 },
+  files: [],
+  fileQ: '',
+  fileSum: { usage: 0, quota: 0, count: 0, bytes: 0 },
+  autoLog: [],
+  preview: null,
   attach: null                              // { dataUrl, thumb, w, h, bytes }
 };
 
@@ -1135,7 +1247,7 @@ const $ = (sel, root = document) => root.querySelector(sel);
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const clip = (s, n) => (String(s).length > n ? String(s).slice(0, n) + '…' : String(s));
 const fmt = (n) => n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + 'k' : String(n);
-const mb = (bytes) => (bytes / 1048576).toFixed(1) + 'MB';
+const mb = (bytes) => bytes < 1024 * 1024 ? Math.max(1, Math.round(bytes / 1024)) + 'KB' : (bytes / 1048576).toFixed(1) + 'MB';
 const wt = (params) => ({
   int8: (params / 1048576).toFixed(1),
   int4: ((params / 2 + (params / 128) * 2) / 1048576).toFixed(1)
@@ -1148,7 +1260,8 @@ function save() {
     Store.set('settings', state.settings),
     Store.set('sessions', state.sessions),
     Store.set('activeId', state.activeId),
-    Store.set('log', state.log.slice(-200))
+    Store.set('log', state.log.slice(-200)),
+    Store.set('autoLog', state.autoLog.slice(0, 12))
   ]);
 }
 
@@ -1271,6 +1384,7 @@ function render() {
     <header>
       <div class="brand">tomp <b>1.0</b><span class="ver">${esc(m.tag)}</span><span class="ver">v${VERSION}</span></div>
       <div class="grow"></div>
+      ${state.settings.autoMode ? '<span class="pill auto"><i></i>自动</span>' : ''}
       <span class="pill ${ch.cls}"><i></i>${esc(ch.label)}</span>
     </header>
     <main>${viewHtml()}</main>
@@ -1287,10 +1401,17 @@ function render() {
     </div>
     ${state.attach ? `<div class="attach"><img src="${state.attach.thumb}" alt=""><div class="ai"><b>${state.attach.w}×${state.attach.h}</b><small>${mb(state.attach.bytes)} · 待发送</small></div><button id="unpick">×</button></div>` : ''}
     <nav class="tabs">
-      ${[['chat', '对话', '◍'], ['memory', '记忆', '▤'], ['safety', '安全', '⛨'], ['settings', '设置', '⚙']]
+      ${[['chat', '对话', '◍'], ['files', '文件', '▣'], ['memory', '记忆', '▤'], ['safety', '安全', '⛨'], ['settings', '设置', '⚙']]
         .map(([id, label, icon]) => `<button data-tab="${id}" class="${state.view === id ? 'act' : ''}"><span>${icon}</span>${label}</button>`).join('')}
     </nav>
     <input type="file" id="file" accept="image/*" hidden>`;
+  if (state.preview) app.insertAdjacentHTML('beforeend', `<div class="modal" id="pv">
+    <div class="mbox">
+      <div class="mhead"><b>${esc(state.preview.name)}</b><button id="pv-x">×</button></div>
+      ${(state.preview.type || '').startsWith('image/')
+        ? `<img src="${state.preview.url}" alt="">`
+        : `<pre>${esc(state.preview.text || '（二进制文件，用「下」下载看）')}</pre>`}
+    </div></div>`);
   bindChrome();
   if (state.view === 'chat') { renderMsgs(); }
 }
@@ -1308,6 +1429,7 @@ function channelState() {
 
 function viewHtml() {
   if (state.view === 'chat') return chatHtml();
+  if (state.view === 'files') return filesHtml();
   if (state.view === 'memory') return memoryHtml();
   if (state.view === 'safety') return safetyHtml();
   return settingsHtml();
@@ -1376,6 +1498,123 @@ function renderMsgs() {
   }));
   const sc = $('#scroller');
   if (sc) sc.scrollTop = sc.scrollHeight;
+}
+
+function fileIcon(f) {
+  if ((f.type || '').startsWith('image/')) return '▤';
+  if ((f.type || '').includes('json')) return '{}';
+  if ((f.type || '').includes('markdown')) return 'MD';
+  return '·';
+}
+
+function filesHtml() {
+  const sum = state.fileSum;
+  const q = state.fileQ.trim().toLowerCase();
+  const list = state.files.filter((f) => !q || f.name.toLowerCase().includes(q));
+  const pct = sum.quota ? Math.min(100, (sum.usage / sum.quota) * 100) : 0;
+  return `<div class="view">
+    <div class="card">
+      <h3>AI 私有文件库 <em>本地 · 不上传</em></h3>
+      <div class="kv">
+        <span>文件</span><b>${sum.count} 个 / ${mb(sum.bytes)}</b>
+        <span>浏览器配额</span><b>${mb(sum.usage)} / ${mb(sum.quota)}（${pct.toFixed(1)}%）</b>
+        <span>存放位置</span><b>本机 IndexedDB，清浏览器数据会一起清掉</b>
+      </div>
+      <div class="row" style="margin-top:11px">
+        <button class="btn pri" id="f-up">上传文件</button>
+        <button class="btn" id="f-refresh">刷新</button>
+        <button class="btn danger" id="f-clear">清空文件库</button>
+      </div>
+      <input type="file" id="libfile" multiple hidden>
+      <div class="field" style="margin-top:11px"><input id="f-q" placeholder="搜文件名…" value="${esc(state.fileQ)}"></div>
+      <p class="hint">拖文件到这块区域也能存。文本类文件可以「引用」进对话，图片会在文件页直接预览。</p>
+    </div>
+
+    <div class="card">
+      <h3>文件 <em>${list.length}${q ? ' / ' + state.files.length : ''}</em></h3>
+      ${list.length ? `<div class="list">
+        ${list.map((f) => `<div class="item">
+          <div class="fic">${fileIcon(f)}</div>
+          <div class="t"><b>${esc(f.name)}</b><small>${mb(f.size)} · ${f.origin === 'auto' ? '自动' : f.origin === 'ref' ? '引用' : '上传'} · ${new Date(f.createdAt).toLocaleString('zh-CN')}</small></div>
+          <button class="btn sm" data-fview="${f.id}">看</button>
+          ${f.text ? `<button class="btn sm" data-fref="${f.id}">引用</button>` : ''}
+          <button class="btn sm" data-fget="${f.id}">下</button>
+          <button class="btn sm danger" data-fdel="${f.id}">删</button>
+        </div>`).join('')}
+      </div>` : `<p class="hint">${q ? '没有匹配的文件。' : '还空着。上传一个，或者开着自动化模式聊两句，产出会自动落进来。'}</p>`}
+    </div>
+
+    <div class="card">
+      <h3>自动化 <em>${state.settings.autoMode ? '开着' : '关着'}</em></h3>
+      <p>开着时，这三件事全在本地做，不联网：</p>
+      <div class="kv">
+        <span>1</span><b>每轮对话追加进 <code>记忆流/日期.md</code>（同一天一个文件，不碎）</b>
+        <span>2</span><b>发的图另存进文件库（原图已压缩，图片不出设备）</b>
+        <span>3</span><b>记忆压缩时把整段会话导出成 <code>归档/…json</code></b>
+      </div>
+      <div class="row" style="margin-top:11px">
+        <button class="btn ${state.settings.autoMode ? 'pri' : ''}" id="f-auto">${state.settings.autoMode ? '关闭自动化' : '开启自动化'}</button>
+      </div>
+      ${state.autoLog.length ? `<div class="divider"></div><div class="list">${state.autoLog.slice(0, 6).map((l) => `<div class="item"><div class="t"><b>${esc(l.kind)}</b><small>${new Date(l.t).toLocaleTimeString('zh-CN')} · ${esc(l.text)}</small></div><span class="tag">AUTO</span></div>`).join('')}</div>` : '<p class="hint" style="margin-top:9px">还没有自动动作。</p>'}
+    </div>
+  </div>`;
+}
+
+async function refreshFiles() {
+  state.files = await Store.fileList();
+  let usage = 0, quota = 0;
+  try {
+    const est = await navigator.storage?.estimate?.();
+    if (est) { usage = est.usage || 0; quota = est.quota || 0; }
+  } catch { /* 有的浏览器不给配额，忽略 */ }
+  state.fileSum = {
+    count: state.files.length,
+    bytes: state.files.reduce((n, f) => n + (f.size || 0), 0),
+    usage, quota
+  };
+  return state.fileSum;
+}
+
+async function uploadFiles(fileList) {
+  const arr = [...fileList];
+  for (const f of arr) {
+    const text = /^text\/|json|markdown|csv/.test(f.type) || /\.(md|txt|json|csv|log)$/i.test(f.name);
+    await putFile({ name: f.name, type: f.type || 'application/octet-stream', blob: f, origin: 'upload', text });
+  }
+  await refreshFiles();
+  render();
+}
+
+async function previewFile(id) {
+  const rec = await Store.fileGet(id);
+  if (!rec) return;
+  const url = URL.createObjectURL(rec.blob);
+  state.preview = { name: rec.name, type: rec.type, url };
+  if (rec.text) state.preview.text = clip(await rec.blob.text(), 4000);
+  render();
+}
+
+async function quoteFile(id) {
+  const rec = await Store.fileGet(id);
+  if (!rec) return;
+  const body = clip(await rec.blob.text(), 3000);
+  const input = $('#input');
+  const tag = `【引用文件：${rec.name}】\n`;
+  input.value = (input.value ? input.value + '\n\n' : '') + tag + body + '\n\n';
+  input.style.height = Math.min(132, input.scrollHeight) + 'px';
+  state.view = 'chat';
+  render();
+  setTimeout(() => input.focus(), 50);
+}
+
+async function downloadFile(id) {
+  const rec = await Store.fileGet(id);
+  if (!rec) return;
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(rec.blob);
+  a.download = rec.name.split('/').pop();
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
 }
 
 function memoryHtml() {
@@ -1613,6 +1852,57 @@ function bindChrome() {
     logEvent('自检', `安全库自检 ${state.selftest.pass}/${state.selftest.total}`);
     save(); render();
   });
+
+  // 文件页
+  const fup = $('#f-up');
+  if (fup) fup.addEventListener('click', () => $('#libfile')?.click());
+  const lf = $('#libfile');
+  if (lf) lf.addEventListener('change', () => { if (lf.files?.length) uploadFiles(lf.files); lf.value = ''; });
+  const frf = $('#f-refresh'); if (frf) frf.addEventListener('click', async () => { await refreshFiles(); render(); });
+  const fcl = $('#f-clear'); if (fcl) fcl.addEventListener('click', async () => {
+    if (!confirm('清空本地文件库？不可恢复。')) return;
+    for (const f of state.files) await Store.fileDel(f.id);
+    await refreshFiles(); render();
+  });
+  const fq = $('#f-q'); if (fq) fq.addEventListener('input', () => {
+    state.fileQ = fq.value;
+    const pos = fq.selectionStart;
+    render();
+    const el = $('#f-q'); if (el) { el.focus(); el.setSelectionRange(pos, pos); }
+  });
+  document.querySelectorAll('[data-fview]').forEach((b) => b.addEventListener('click', () => previewFile(b.dataset.fview)));
+  document.querySelectorAll('[data-fref]').forEach((b) => b.addEventListener('click', () => quoteFile(b.dataset.fref)));
+  document.querySelectorAll('[data-fget]').forEach((b) => b.addEventListener('click', () => downloadFile(b.dataset.fget)));
+  document.querySelectorAll('[data-fdel]').forEach((b) => b.addEventListener('click', async () => {
+    if (!confirm('删掉这个文件？')) return;
+    await Store.fileDel(b.dataset.fdel); await refreshFiles(); render();
+  }));
+  const fa = $('#f-auto'); if (fa) fa.addEventListener('click', async () => {
+    state.settings.autoMode = !state.settings.autoMode;
+    await save(); render();
+  });
+  const pvx = $('#pv-x');
+  if (pvx) pvx.addEventListener('click', () => {
+    if (state.preview?.url) URL.revokeObjectURL(state.preview.url);
+    state.preview = null; render();
+  });
+  const pvm = $('#pv');
+  if (pvm) pvm.addEventListener('click', (e) => {
+    if (e.target.id !== 'pv') return;
+    if (state.preview?.url) URL.revokeObjectURL(state.preview.url);
+    state.preview = null; render();
+  });
+
+  // 拖拽上传（整页）
+  if (!window.__tompDrop) {
+    window.__tompDrop = true;
+    window.addEventListener('dragover', (e) => { e.preventDefault(); });
+    window.addEventListener('drop', async (e) => {
+      if (!e.dataTransfer?.files?.length) return;
+      e.preventDefault();
+      await uploadFiles(e.dataTransfer.files);
+    });
+  }
 
   // 记忆页
   document.querySelectorAll('[data-open]').forEach((el) => el.addEventListener('click', (e) => {
@@ -1888,9 +2178,41 @@ async function send() {
   if (filtered.blocked) logEvent('输出拦截', finalText, { category: 'output' });
   if (filtered.flags.length) logEvent('脱敏', filtered.flags.join(','));
 
+  // 自动化：产出落到本地私有文件库（不联网）
+  if (state.settings.autoMode) {
+    try {
+      const stamp = new Date().toLocaleTimeString('zh-CN');
+      await appendDaily(`\n## ${stamp} · ${m.tag}\n- 问：${clip(text || '（一张图）', 240)}\n- 答：${clip(finalText, 1500)}\n- ${used === 'local' ? '本机' : '云端'}${upstreamModel ? ' / ' + upstreamModel : ''} · 首字 ${ttft}ms · 总 ${state.perf.lastMs}ms\n`);
+      await autoLog('记忆流', `追加一轮 · ${finalText.length} 字`);
+      if (img) {
+        const bin = atob(img.dataUrl.split(',')[1] || '');
+        const arr = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+        const d = new Date();
+        const p2 = (n2) => String(n2).padStart(2, '0');
+        await putFile({
+          name: `图片/${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}.jpg`,
+          type: 'image/jpeg', blob: new Blob([arr], { type: 'image/jpeg' }), origin: 'auto'
+        });
+        await autoLog('图片', `${img.w}×${img.h} · ${mb(arr.length)}`);
+      }
+      await refreshFiles();
+    } catch (e) {
+      await autoLog('自动化失败', String(e.message || e));
+    }
+  }
+
   if (s.autoCompact) {
     const plan = compactPlan(sess);
     if (plan) {
+      if (state.settings.autoMode) {
+        try {
+          const dump = JSON.stringify({ session: sess.name, at: new Date().toISOString(), messages: sess.messages }, null, 2);
+          await putFile({ name: `归档/${sess.name}-${Date.now()}.json`, type: 'application/json', blob: new Blob([dump], { type: 'application/json' }), origin: 'auto', text: true });
+          await autoLog('归档', `${sess.name} · ${sess.messages.length} 条`);
+          await refreshFiles();
+        } catch (e) { await autoLog('归档失败', String(e.message || e)); }
+      }
       const next = applyCompaction(sess, plan);
       Object.keys(next).forEach((k) => { if (k !== 'messages') sess[k] = next[k]; });
       sess.messages = next.messages;
@@ -1907,17 +2229,19 @@ async function send() {
 
 /* ================= 启动 ================= */
 async function boot() {
-  const [settings, sessions, activeId, log] = await Promise.all([
-    Store.get('settings', null), Store.get('sessions', null), Store.get('activeId', ''), Store.get('log', [])
+  const [settings, sessions, activeId, log, autoLog] = await Promise.all([
+    Store.get('settings', null), Store.get('sessions', null), Store.get('activeId', ''), Store.get('log', []), Store.get('autoLog', [])
   ]);
   state.settings = { ...DEFAULT_SETTINGS, ...(settings || {}) };
   if (!MODELS[state.settings.modelId]) state.settings.modelId = MODEL_ID;
   state.sessions = Array.isArray(sessions) && sessions.length ? sessions : [makeSession('上下文 1')];
   state.activeId = state.sessions.find((s) => s.id === activeId) ? activeId : state.sessions[0].id;
   state.log = Array.isArray(log) ? log : [];
+  state.autoLog = Array.isArray(autoLog) ? autoLog : [];
   render();
   probeChannels().then(() => { if (!state.busy) render(); });
   probeLocal().then(() => { if (!state.busy) render(); });
+  refreshFiles().then(() => { if (!state.busy && state.view === 'files') render(); });
 }
 
 boot();

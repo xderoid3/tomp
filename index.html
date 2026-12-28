@@ -171,6 +171,14 @@ code{font-family:var(--mono);font-size:11.5px;background:var(--panel2);padding:1
 .mbox img{max-width:100%;max-height:70vh;object-fit:contain;background:#000}
 .mbox pre{margin:0;padding:12px;overflow:auto;font:11.5px/1.6 var(--mono);color:var(--tx);white-space:pre-wrap}
 
+/* ===== 思考折叠 ===== */
+details.think{margin-top:8px;border-left:2px solid var(--lime-dim);padding-left:9px}
+details.think summary{cursor:pointer;font:10.5px/1.5 var(--mono);color:var(--lime);list-style:none;user-select:none}
+details.think summary::-webkit-details-marker{display:none}
+details.think summary::before{content:'▸ ';color:var(--dim2)}
+details.think[open] summary::before{content:'▾ '}
+details.think div{margin-top:6px;font-size:11.5px;line-height:1.65;color:var(--dim);white-space:pre-wrap;max-height:260px;overflow:auto}
+
 </style>
 </head>
 <body>
@@ -1038,7 +1046,7 @@ async function shrinkImage(file, max = 768, quality = 0.82) {
 
 /* ===== web/app.mjs ===== */
 /* ================= 常量 ================= */
-const VERSION = '1.6.0';
+const VERSION = '1.7.0';
 
 const MODELS = {
   'tomp-1.0-flash': {
@@ -1094,7 +1102,8 @@ const DEFAULT_SETTINGS = {
 /* ================= 内置云端：已找好接好，无可配置项 ================= */
 const LOCAL_BASE = 'http://127.0.0.1:8080';
 const CHANNELS = [
-  { id: 'freeai', base: 'https://api.keyapiaifree.com/v1', models: ['free-ai'], note: '主通道 · 不限 45s' },
+  { id: 'kilo', base: 'https://api.kilo.ai/api/gateway', models: ['kilo-auto/free'], note: '主通道 · 带思考' },
+  { id: 'freeai', base: 'https://api.keyapiaifree.com/v1', models: ['free-ai'], note: '快通道 · 无思考' },
   { id: 'poll', base: 'https://text.pollinations.ai/openai', models: ['openai', 'openai-fast'], note: '备用 · 45s/条' }
 ];
 
@@ -1328,7 +1337,7 @@ async function probeLocal() {
 }
 
 /* 单次请求：ch = cloud | local，base/model 由调用方指定 */
-async function request(ch, messages, onDelta, signal, model, base, onFirst) {
+async function request(ch, messages, onDelta, signal, model, base, onFirst, onThink) {
   const s = state.settings;
   const m = curModel();
   const url = ch === 'cloud' ? base + '/chat/completions' : LOCAL_BASE + '/v1/chat/completions';
@@ -1377,7 +1386,10 @@ async function request(ch, messages, onDelta, signal, model, base, onFirst) {
           try {
             const j = JSON.parse(data);
             if (j.model) upstreamModel = j.model;
-            const d = j.choices?.[0]?.delta?.content || '';
+            const dl = j.choices?.[0]?.delta || {};
+            const th = dl.reasoning || dl.reasoning_content || '';
+            if (th && onThink) { tick(); onThink(th); }
+            const d = dl.content || '';
             if (d) { tick(); onDelta(d); }
           } catch { /* 半包，忽略 */ }
         }
@@ -1387,7 +1399,10 @@ async function request(ch, messages, onDelta, signal, model, base, onFirst) {
   }
   const j = await res.json();
   if (j.model) upstreamModel = j.model;
-  const text = j.choices?.[0]?.message?.content || '';
+  const mm = j.choices?.[0]?.message || {};
+  const th = mm.reasoning || mm.reasoning_content || '';
+  if (th && onThink) { tick(); onThink(th); }
+  const text = mm.content || '';
   if (text) { tick(); onDelta(text); }
   return j.choices?.[0]?.finish_reason || 'stop';
 }
@@ -1488,7 +1503,10 @@ function msgHtml(m) {
     ? `本机 ${esc(m.model || 'tomp-1.0-flash')}`
     : (m.upstream ? '云端 · ' + clip(m.upstream, 34) : '云端通道');
   const ttft = m.ttft ? ` · 首字 ${(m.ttft / 1000).toFixed(1)}s` : '';
-  return `<div class="msg ai" data-id="${m.id}">${inlineMd(m.text)}<span class="meta"><b>tomp</b> · ${esc(tag)} · ${m.tokens || 0} tok${ttft}${m.vision ? ' · 看图' : ''}</span></div>`;
+  const thinkBtn = m.reasoning
+    ? `<details class="think"><summary>查看思考 · ${m.reasoning.length} 字</summary><div>${esc(m.reasoning)}</div></details>`
+    : '';
+  return `<div class="msg ai" data-id="${m.id}">${inlineMd(m.text)}${thinkBtn}<span class="meta"><b>tomp</b> · ${esc(tag)} · ${m.tokens || 0} tok${ttft}${m.vision ? ' · 看图' : ''}</span></div>`;
 }
 
 function renderMsgs() {
@@ -2202,6 +2220,7 @@ async function send() {
   let acc = '';
   let used = '';
   let written = [];
+  let accThink = '';
   let ttft = 0;
   let visionNote = '';
   let visionFail = '';
@@ -2218,9 +2237,13 @@ async function send() {
       const el = document.querySelector(`.msg[data-id="${placeholder.id}"]`);
       if (!el) return;
       const slow = Date.now() - t0 > 6000;
-      const body = acc ? esc(acc) : (slow
-        ? '<span style="color:var(--dim2)">仍在生成（上游较慢）…</span>'
-        : '<span class="typing"><i></i><i></i><i></i></span>');
+      const body = acc
+        ? esc(acc) + (accThink ? `<details class="think" open><summary>思考中 · ${accThink.length} 字</summary><div>${esc(accThink.slice(-1200))}</div></details>` : '')
+        : (accThink
+          ? `<span style="color:var(--dim2)">在想…（${accThink.length} 字）</span><details class="think" open><summary>思考中</summary><div>${esc(accThink.slice(-1200))}</div></details>`
+          : (slow
+            ? '<span style="color:var(--dim2)">仍在生成（上游较慢）…</span>'
+            : '<span class="typing"><i></i><i></i><i></i></span>'));
       el.innerHTML = `${body}<span class="meta"><b>tomp</b> · ${used === 'local' ? '本机' : '云端'} · 生成中${visionNote ? ' · 已看图' : ''}</span>`;
       const sc = $('#scroller'); if (sc) sc.scrollTop = sc.scrollHeight;
     });
@@ -2269,7 +2292,10 @@ async function send() {
         await request(ch, payload, (d) => {
           if (!ttft) { ttft = Date.now() - tStart; state.perf.ttft = ttft; }
           acc += d; paintNow();
-        }, signal, model, base);
+        }, signal, model, base, null, (t) => {
+          if (!ttft) { ttft = Date.now() - tStart; state.perf.ttft = ttft; }
+          accThink += t; paintNow();
+        });
         used = ch;
         err = null;
         break;
@@ -2317,9 +2343,13 @@ async function send() {
     ? finalText.replace(FILE_BLOCK, (_, p) => `\n> 已写入文件库：${p}\n`).trim()
     : finalText;
   const idx = sess.messages.findIndex((x) => x.id === placeholder.id);
+  let think = '';
+  if (accThink) {
+    think = filterOutput(accThink, { maskPII: s.maskPII }).text.slice(0, 4000);
+  }
   const msg = makeMessage('assistant', shownText, {
     channel: used || 'error', flags: filtered.flags, upstream: upstreamModel,
-    ttft, vision: !!visionNote, model: m.id
+    ttft, vision: !!visionNote, model: m.id, reasoning: think
   });
   if (idx >= 0) sess.messages[idx] = msg;
   sess.updatedAt = Date.now();

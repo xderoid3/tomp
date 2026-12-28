@@ -1038,7 +1038,7 @@ async function shrinkImage(file, max = 768, quality = 0.82) {
 
 /* ===== web/app.mjs ===== */
 /* ================= 常量 ================= */
-const VERSION = '1.5.1';
+const VERSION = '1.6.0';
 
 const MODELS = {
   'tomp-1.0-flash': {
@@ -1065,6 +1065,13 @@ const SYSTEM_PROMPT = [
   '涉及医疗、法律、投资时给出通用信息并提示风险；涉及自伤时优先关心人，不给方法。',
   '硬规矩：时间、地点、数字、人物结局只要不确定，就说「我不确定」，不要为了句子顺去补细节。',
   '被问到你是谁、什么模型：先说「我是 tomp」，再补一句「底层实际跑在第三方模型上」；不要把上游品牌名当成自己的名字。'
+].join('');
+
+const WORKSPACE_RULES = [
+  '【文件工作区】用户要你产出文件、代码、项目时，直接写文件，不要只说"我写好了"。每个文件用下面这个块包起来，App 会自动存进本地私有文件库：',
+  '<<<FILE: 相对路径>>> 文件内容 <<<END>>>',
+  '路径用正斜杠（如 apk/app/src/main/AndroidManifest.xml），不要绝对路径、不要 ..。',
+  '你没联网、没跑构建：产出的是源码和构建脚本，不要说"已经编译成 APK 可以安装"，那需要用户本机用 gradle 打包。'
 ].join('');
 
 const PRO_EXTRA = [
@@ -1535,6 +1542,7 @@ function filesHtml() {
       <div class="row" style="margin-top:11px">
         <button class="btn pri" id="f-up">上传文件</button>
         <button class="btn" id="f-refresh">刷新</button>
+        <button class="btn" id="f-zip">打包下载</button>
         <button class="btn danger" id="f-clear">清空文件库</button>
       </div>
       <input type="file" id="libfile" multiple hidden>
@@ -1547,7 +1555,7 @@ function filesHtml() {
       ${list.length ? `<div class="list">
         ${list.map((f) => `<div class="item">
           <div class="fic">${fileIcon(f)}</div>
-          <div class="t"><b>${esc(f.name)}</b><small>${mb(f.size)} · ${f.origin === 'auto' ? '自动' : f.origin === 'ref' ? '引用' : '上传'} · ${new Date(f.createdAt).toLocaleString('zh-CN')}</small></div>
+          <div class="t"><b>${esc(f.name)}</b><small>${mb(f.size)} · ${f.origin === 'auto' ? '自动' : f.origin === 'ai' ? 'AI 生成' : f.origin === 'ref' ? '引用' : '上传'} · ${new Date(f.createdAt).toLocaleString('zh-CN')}</small></div>
           <button class="btn sm" data-fview="${f.id}">看</button>
           ${f.text ? `<button class="btn sm" data-fref="${f.id}">引用</button>` : ''}
           <button class="btn sm" data-fget="${f.id}">下</button>
@@ -1563,6 +1571,7 @@ function filesHtml() {
         <span>1</span><b>每轮对话追加进 <code>记忆流/日期.md</code>（同一天一个文件，不碎）</b>
         <span>2</span><b>发的图另存进文件库（原图已压缩，图片不出设备）</b>
         <span>3</span><b>记忆压缩时把整段会话导出成 <code>归档/…json</code></b>
+        <span>4</span><b>你在对话里要文件/项目，AI 直接写成文件进来（<code>&lt;&lt;&lt;FILE: 路径&gt;&gt;&gt;</code> 块），能整库打包成 zip</b>
       </div>
       <div class="row" style="margin-top:11px">
         <button class="btn ${state.settings.autoMode ? 'pri' : ''}" id="f-auto">${state.settings.autoMode ? '关闭自动化' : '开启自动化'}</button>
@@ -1871,6 +1880,23 @@ function bindChrome() {
   const lf = $('#libfile');
   if (lf) lf.addEventListener('change', () => { if (lf.files?.length) uploadFiles(lf.files); lf.value = ''; });
   const frf = $('#f-refresh'); if (frf) frf.addEventListener('click', async () => { await refreshFiles(); render(); });
+  const fz = $('#f-zip'); if (fz) fz.addEventListener('click', async () => {
+    if (!state.files.length) return alert('文件库是空的');
+    fz.disabled = true; fz.textContent = '打包中…';
+    try {
+      const recs = [];
+      for (const f of state.files) { const r = await Store.fileGet(f.id); if (r) recs.push(r); }
+      const blob = await makeZip(recs);
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `tomp-文件库-${new Date().toISOString().slice(0, 10)}.zip`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 3000);
+      await autoLog('打包', `${recs.length} 个文件 · ${mb(blob.size)}`);
+    } catch (e) { alert('打包失败：' + e.message); }
+    fz.disabled = false; fz.textContent = '打包下载';
+    render();
+  });
   const fcl = $('#f-clear'); if (fcl) fcl.addEventListener('click', async () => {
     if (!confirm('清空本地文件库？不可恢复。')) return;
     for (const f of state.files) await Store.fileDel(f.id);
@@ -2025,6 +2051,96 @@ async function wipeAll() {
   await save(); render();
 }
 
+/* ================= AI 写文件（文件工作区） ================= */
+const FILE_BLOCK = /<<<FILE:\s*([^\n>]{1,120}?)\s*>>>\r?\n([\s\S]*?)\r?\n?<<<END>>>/g;
+
+function parseFileBlocks(text) {
+  const out = [];
+  if (!text) return out;
+  let m;
+  FILE_BLOCK.lastIndex = 0;
+  while ((m = FILE_BLOCK.exec(text))) {
+    const path = m[1].replace(/^[./\\]+/, '').replace(/\.\./g, '').trim();
+    if (!path) continue;
+    out.push({ path, body: m[2] });
+  }
+  return out;
+}
+
+const mimeOf = (path) => {
+  const ext = (path.split('.').pop() || '').toLowerCase();
+  if (['java', 'kt', 'gradle', 'xml', 'json', 'md', 'txt', 'js', 'mjs', 'ts', 'py', 'html', 'css', 'yml', 'yaml', 'sh', 'pro', 'properties'].includes(ext)) {
+    return ext === 'json' ? 'application/json' : ext === 'md' ? 'text/markdown' : 'text/plain';
+  }
+  if (['png'].includes(ext)) return 'image/png';
+  if (['jpg', 'jpeg'].includes(ext)) return 'image/jpeg';
+  return 'application/octet-stream';
+};
+
+async function saveAiFiles(blocks) {
+  const saved = [];
+  for (const b of blocks) {
+    const type = mimeOf(b.path);
+    const rec = await putFile({ name: b.path, type, blob: new Blob([b.body], { type }), origin: 'ai', text: type.startsWith('text/') || type.includes('json') || type.includes('markdown') });
+    saved.push(rec);
+  }
+  if (saved.length) {
+    await autoLog('AI 写文件', `${saved.length} 个 · ${saved[0].name}${saved.length > 1 ? ' 等' : ''}`);
+    await refreshFiles();
+  }
+  return saved;
+}
+
+/* ================= 打包（store-only zip，离线可用） ================= */
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1;
+    t[n] = c >>> 0;
+  }
+  return t;
+})();
+function crc32(u8) {
+  let c = 0xFFFFFFFF;
+  for (let i = 0; i < u8.length; i++) c = CRC_TABLE[(c ^ u8[i]) & 0xFF] ^ (c >>> 8);
+  return (c ^ 0xFFFFFFFF) >>> 0;
+}
+async function makeZip(records) {
+  const enc = new TextEncoder();
+  const parts = [];
+  const central = [];
+  let offset = 0;
+  for (const r of records) {
+    const data = new Uint8Array(await r.blob.arrayBuffer());
+    const name = enc.encode(r.name);
+    const crc = crc32(data);
+    const lh = new DataView(new ArrayBuffer(30));
+    lh.setUint32(0, 0x04034b50, true); lh.setUint16(4, 20, true); lh.setUint16(6, 0, true);
+    lh.setUint16(8, 0, true); lh.setUint32(10, 0, true); lh.setUint32(14, crc, true);
+    lh.setUint32(18, data.length, true); lh.setUint32(22, data.length, true);
+    lh.setUint16(26, name.length, true); lh.setUint16(28, 0, true);
+    parts.push(new Uint8Array(lh.buffer), name, data);
+    const ch = new DataView(new ArrayBuffer(46));
+    ch.setUint32(0, 0x02014b50, true); ch.setUint16(4, 20, true); ch.setUint16(6, 20, true);
+    ch.setUint16(8, 0, true); ch.setUint16(10, 0, true); ch.setUint32(12, 0, true);
+    ch.setUint32(16, crc, true); ch.setUint32(20, data.length, true); ch.setUint32(24, data.length, true);
+    ch.setUint16(28, name.length, true); ch.setUint16(30, 0, true); ch.setUint16(32, 0, true);
+    ch.setUint16(34, 0, true); ch.setUint16(36, 0, true); ch.setUint32(38, 0, true);
+    ch.setUint32(42, offset, true);
+    central.push(new Uint8Array(ch.buffer), name);
+    offset += 30 + name.length + data.length;
+  }
+  const cd = new Uint8Array(central.reduce((n, a) => n + a.length, 0));
+  let p = 0;
+  for (const a of central) { cd.set(a, p); p += a.length; }
+  const end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0, 0x06054b50, true);
+  end.setUint16(8, records.length, true); end.setUint16(10, records.length, true);
+  end.setUint32(12, cd.length, true); end.setUint32(16, offset, true);
+  return new Blob([...parts, cd, new Uint8Array(end.buffer)], { type: 'application/zip' });
+}
+
 /* ================= 附图 ================= */
 async function attachFile(file) {
   if (!file.type.startsWith('image/')) return;
@@ -2073,7 +2189,7 @@ async function send() {
   const extra = verdict.decision === 'caution'
     ? `\n注意：本条涉及${verdict.label}。给出通用信息 + 明确风险提示，并建议线下专业渠道；不给确定性结论。`
     : '';
-  const sys = SYSTEM_PROMPT + extra + (m.vision ? '\n' + PRO_EXTRA : '');
+  const sys = SYSTEM_PROMPT + extra + (m.vision ? '\n' + PRO_EXTRA : '') + (s.autoMode ? '\n' + WORKSPACE_RULES : '');
 
   const placeholder = makeMessage('assistant', '', { channel: '' });
   sess.messages.push(placeholder);
@@ -2085,6 +2201,7 @@ async function send() {
   const tStart = Date.now();
   let acc = '';
   let used = '';
+  let written = [];
   let ttft = 0;
   let visionNote = '';
   let visionFail = '';
@@ -2182,8 +2299,25 @@ async function send() {
 
   state.perf.lastMs = Date.now() - tStart;
 
+  // 自动化：AI 写出来的文件落进私有文件库
+  if (state.settings.autoMode && finalText && used !== 'error') {
+    const blocks = parseFileBlocks(finalText);
+    if (blocks.length) {
+      try {
+        written = await saveAiFiles(blocks);
+        sess.messages.push(makeMessage('notice', `已写进文件库 ${written.length} 个文件：${written.slice(0, 3).map((f) => f.name).join('、')}${written.length > 3 ? ' 等' : ''}`));
+      } catch (e) {
+        await autoLog('写文件失败', String(e.message || e));
+      }
+    }
+  }
+
+  // 展示时把文件块折叠成一行提示（内容已经在文件库里）
+  const shownText = state.settings.autoMode && written.length
+    ? finalText.replace(FILE_BLOCK, (_, p) => `\n> 已写入文件库：${p}\n`).trim()
+    : finalText;
   const idx = sess.messages.findIndex((x) => x.id === placeholder.id);
-  const msg = makeMessage('assistant', finalText, {
+  const msg = makeMessage('assistant', shownText, {
     channel: used || 'error', flags: filtered.flags, upstream: upstreamModel,
     ttft, vision: !!visionNote, model: m.id
   });
